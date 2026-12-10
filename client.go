@@ -11,62 +11,135 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const (
-	DefaultBaseURL        = "https://api.chargezen.com"
-	WebhookToleranceSecs  = 300
-)
+// DefaultBaseURL is the Chargezen public API. Request paths are relative to it.
+const DefaultBaseURL = "https://api.chargezen.com/v1"
 
+// WebhookToleranceSecs is how far webhook-timestamp may be from now, in seconds.
+const WebhookToleranceSecs = 300
+
+// MaxWebhookBodyBytes caps the body WebhookMiddleware reads.
+const MaxWebhookBodyBytes = 1 << 20
+
+// Client calls the Chargezen API with a workspace API key. Every request sends
+// both parts of the key: KeyID (ekid_...) as X-Chargezen-Key-Id and Secret
+// (esk_...) as Authorization: Bearer.
 type Client struct {
 	BaseURL    string
-	APIKey     string
+	KeyID      string
+	Secret     string
 	HTTPClient *http.Client
 }
 
-func NewClient(apiKey string) *Client {
+// NewClient returns a Client for the API key with this key ID and secret,
+// both shown once in Chargezen Settings > API keys.
+func NewClient(keyID, secret string) *Client {
 	return &Client{
 		BaseURL:    DefaultBaseURL,
-		APIKey:     strings.TrimSpace(apiKey),
+		KeyID:      strings.TrimSpace(keyID),
+		Secret:     strings.TrimSpace(secret),
 		HTTPClient: &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
+// APIError is a refusal from the Chargezen API. Email refusals carry only a
+// Message ({"error": "message"}); events and people refusals also carry a Code
+// and Failure ({"error": {"code", "message", "failure"}}). Failure "permanent"
+// means retrying the same request won't help.
+type APIError struct {
+	StatusCode int
+	Code       string
+	Message    string
+	Failure    string
+}
+
+func (e *APIError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("chargezen HTTP %d %s: %s", e.StatusCode, e.Code, e.Message)
+	}
+	return fmt.Sprintf("chargezen HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+func parseAPIError(status int, body []byte) *APIError {
+	apiErr := &APIError{StatusCode: status, Message: strings.TrimSpace(string(body))}
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) != nil || len(envelope.Error) == 0 {
+		return apiErr
+	}
+	var message string
+	if json.Unmarshal(envelope.Error, &message) == nil {
+		apiErr.Message = message
+		return apiErr
+	}
+	var detail struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Failure string `json:"failure"`
+	}
+	if json.Unmarshal(envelope.Error, &detail) == nil {
+		apiErr.Code, apiErr.Message, apiErr.Failure = detail.Code, detail.Message, detail.Failure
+	}
+	return apiErr
+}
+
+// EmailMessage is the message object of POST /email/messages.
 type EmailMessage struct {
-	From             string         `json:"from"`
+	LaneType         string         `json:"lane_type"`
+	From             string         `json:"from,omitempty"`
 	To               []string       `json:"to"`
 	ReplyTo          []string       `json:"reply_to,omitempty"`
 	Subject          string         `json:"subject"`
-	BodyText         string         `json:"body_text"`
-	BodyHTML         string         `json:"body_html"`
+	BodyText         string         `json:"body_text,omitempty"`
+	BodyHTML         string         `json:"body_html,omitempty"`
 	SourceRecordType string         `json:"source_record_type"`
 	SourceRecordID   string         `json:"source_record_id"`
-	IdempotencyKey   string         `json:"idempotency_key"`
-	LaneType         string         `json:"lane_type,omitempty"`
+	IdempotencyKey   string         `json:"idempotency_key,omitempty"`
 	Metadata         map[string]any `json:"metadata,omitempty"`
 }
 
-func (c *Client) SendEmail(ctx context.Context, msg EmailMessage) (map[string]any, error) {
+// EmailResult is the body of a successful send. Status is the HTTP status:
+// 201 queued, 200 already sent with this IdempotencyKey (Duplicate is true),
+// 202 held for approval (ApprovalRequired is true).
+type EmailResult struct {
+	Status           int  `json:"-"`
+	Created          bool `json:"created"`
+	Duplicate        bool `json:"duplicate"`
+	Dispatched       bool `json:"dispatched"`
+	ApprovalRequired bool `json:"approval_required"`
+}
+
+// SendEmail sends one email. Resending with the same IdempotencyKey is safe:
+// it returns the first send instead of sending again.
+func (c *Client) SendEmail(ctx context.Context, msg EmailMessage) (*EmailResult, error) {
+	if msg.LaneType == "" {
+		msg.LaneType = "application_service"
+	}
 	if msg.SourceRecordType == "" {
 		msg.SourceRecordType = "go_service"
 	}
 	if msg.SourceRecordID == "" {
 		msg.SourceRecordID = msg.IdempotencyKey
 	}
-	if msg.LaneType == "" {
-		msg.LaneType = "application_service"
-	}
 
-	return c.postJSON(ctx, "/api/v1/external/email/messages", msg.IdempotencyKey, map[string]any{
-		"message": msg,
-	}, http.StatusOK, http.StatusCreated, http.StatusAccepted)
+	var out EmailResult
+	status, err := c.postJSON(ctx, "/email/messages", "", map[string]any{"message": msg}, &out,
+		http.StatusOK, http.StatusCreated, http.StatusAccepted)
+	if err != nil {
+		return nil, err
+	}
+	out.Status = status
+	return &out, nil
 }
 
+// LifecycleEvent is one event of POST /events. Name the person by UserID
+// (your product's id for them), Email or Phone.
 type LifecycleEvent struct {
 	Name       string         `json:"name"`
 	UserID     string         `json:"user_id,omitempty"`
@@ -76,26 +149,46 @@ type LifecycleEvent struct {
 	Properties map[string]any `json:"properties,omitempty"`
 }
 
-func (c *Client) TrackEvent(ctx context.Context, idempotencyKey string, event LifecycleEvent) (map[string]any, error) {
+// EventsResult is the body of a 202 from POST /events.
+type EventsResult struct {
+	CreatedCount   int `json:"created_count"`
+	DuplicateCount int `json:"duplicate_count"`
+}
+
+// TrackEvent records one event. Flows that start on "Custom event" with this
+// name run for the person. Repeating a request with the same idempotencyKey
+// counts its events once.
+func (c *Client) TrackEvent(ctx context.Context, idempotencyKey string, event LifecycleEvent) (*EventsResult, error) {
 	if event.Time == "" {
 		event.Time = time.Now().UTC().Format(time.RFC3339)
 	}
-	return c.postJSON(ctx, "/api/v1/external/events", idempotencyKey, map[string]any{
+	var out EventsResult
+	if _, err := c.postJSON(ctx, "/events", idempotencyKey, map[string]any{
 		"events": []LifecycleEvent{event},
-	}, http.StatusAccepted)
+	}, &out, http.StatusAccepted); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
-func (c *Client) postJSON(ctx context.Context, path, idempotencyKey string, payload any, okCodes ...int) (map[string]any, error) {
+func (c *Client) postJSON(ctx context.Context, path, idempotencyKey string, payload, out any, okCodes ...int) (int, error) {
+	if c.KeyID == "" || c.Secret == "" {
+		return 0, fmt.Errorf("smartytap: set both the key ID (ekid_...) and the secret (esk_...)")
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	url := strings.TrimRight(c.BaseURL, "/") + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+	baseURL := c.BaseURL
+	if baseURL == "" {
+		baseURL = DefaultBaseURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+path, bytes.NewReader(raw))
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	req.Header.Set("X-Chargezen-Key-Id", c.KeyID)
+	req.Header.Set("Authorization", "Bearer "+c.Secret)
 	req.Header.Set("Content-Type", "application/json")
 	if idempotencyKey != "" {
 		req.Header.Set("Idempotency-Key", idempotencyKey)
@@ -107,34 +200,29 @@ func (c *Client) postJSON(ctx context.Context, path, idempotencyKey string, payl
 	}
 	res, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer res.Body.Close()
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return nil, err
+		return res.StatusCode, err
 	}
 
-	statusOK := false
 	for _, code := range okCodes {
 		if res.StatusCode == code {
-			statusOK = true
-			break
+			if out != nil && len(body) > 0 {
+				if err := json.Unmarshal(body, out); err != nil {
+					return res.StatusCode, fmt.Errorf("smartytap: decoding HTTP %d response: %w", res.StatusCode, err)
+				}
+			}
+			return res.StatusCode, nil
 		}
 	}
-	if !statusOK {
-		return nil, fmt.Errorf("smartytap HTTP %d: %s", res.StatusCode, string(body))
-	}
-
-	var out map[string]any
-	if len(body) > 0 {
-		_ = json.Unmarshal(body, &out)
-	}
-	return out, nil
+	return res.StatusCode, parseAPIError(res.StatusCode, body)
 }
 
-// VerifyWebhookSignature validates Standard Webhooks signatures emitted by Chargezen WebhookEndpoint:
+// VerifyWebhookSignature validates the Standard Webhooks signature of a Chargezen webhook delivery:
 // headers webhook-id, webhook-timestamp, webhook-signature ("v1,<base64>").
 func VerifyWebhookSignature(rawBody []byte, webhookID, timestamp, signatureHeader, secret string, now time.Time) bool {
 	if webhookID == "" || timestamp == "" || signatureHeader == "" || secret == "" {
@@ -144,7 +232,8 @@ func VerifyWebhookSignature(rawBody []byte, webhookID, timestamp, signatureHeade
 	if err != nil {
 		return false
 	}
-	if math.Abs(float64(now.Unix()-ts)) > WebhookToleranceSecs {
+	age := now.Unix() - ts
+	if age > WebhookToleranceSecs || age < -WebhookToleranceSecs {
 		return false
 	}
 
@@ -169,10 +258,12 @@ func VerifyWebhookSignature(rawBody []byte, webhookID, timestamp, signatureHeade
 	return false
 }
 
-// WebhookMiddleware rejects unsigned or replayed SmartyTap delivery webhooks before invoking next.
+// WebhookMiddleware rejects unsigned, tampered or stale webhook deliveries
+// before invoking next. It does not drop repeats: a retry carries the same
+// webhook-id, so record the ids you handled and skip ones you have seen.
 func WebhookMiddleware(secret string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rawBody, err := io.ReadAll(r.Body)
+		rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxWebhookBodyBytes))
 		if err != nil {
 			http.Error(w, "unable to read body", http.StatusBadRequest)
 			return
